@@ -1,47 +1,109 @@
 
+
 const express = require("express");
 const crypto = require("crypto");
 
 const app = express();
 app.use(express.json());
 
+const PORT = process.env.PORT || 3000;
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
 
+// Temporary storage for initial testing.
+// Add persistent database storage before production.
 const licenses = new Map();
 
 app.get("/", (req, res) => {
   res.send("RYXX License Server is running!");
 });
 
-app.post("/verify", (req, res) => {
-  const { key } = req.body;
+app.get("/health", (req, res) => {
+  res.json({ success: true, message: "RYXX API online" });
+});
 
-  if (!key || !licenses.has(key)) {
+// ADMIN: Generate license
+app.post("/admin/create", (req, res) => {
+  if (!ADMIN_SECRET ||
+      req.headers.authorization !== ADMIN_SECRET) {
+    return res.status(401).json({
+      success: false,
+      message: "Unauthorized admin"
+    });
+  }
+
+  const days = Number(req.body.days || 30);
+
+  if (!Number.isInteger(days) || days < 1 || days > 3650) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid expiration days"
+    });
+  }
+
+  const key = "RYXX-" +
+    crypto.randomBytes(12).toString("hex").toUpperCase();
+
+  licenses.set(key, {
+    deviceId: null,
+    expiresAt: Date.now() + days * 86400000,
+    active: true
+  });
+
+  res.json({
+    success: true,
+    key: key,
+    expiresAt: licenses.get(key).expiresAt
+  });
+});
+
+// PANEL: Verify license
+app.post("/verify", (req, res) => {
+  const { key, deviceId } = req.body;
+
+  if (typeof key !== "string" ||
+      typeof deviceId !== "string" ||
+      !key.trim() || !deviceId.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: "Key and device ID required"
+    });
+  }
+
+  const license = licenses.get(key.trim());
+
+  if (!license || !license.active) {
     return res.status(403).json({
       success: false,
       message: "Invalid license key"
     });
   }
 
-  res.json({ success: true, message: "License verified" });
-});
-
-app.post("/admin/create", (req, res) => {
-  if (!ADMIN_SECRET ||
-      req.headers.authorization !== ADMIN_SECRET) {
-    return res.status(401).json({ success: false });
+  if (Date.now() > license.expiresAt) {
+    return res.status(403).json({
+      success: false,
+      message: "License expired"
+    });
   }
 
-  const key = "RYXX-" +
-    crypto.randomBytes(8).toString("hex").toUpperCase();
+  if (license.deviceId &&
+      license.deviceId !== deviceId.trim()) {
+    return res.status(403).json({
+      success: false,
+      message: "License already activated on another device"
+    });
+  }
 
-  licenses.set(key, true);
+  if (!license.deviceId) {
+    license.deviceId = deviceId.trim();
+  }
 
-  res.json({ success: true, key });
+  res.json({
+    success: true,
+    message: "License verified",
+    expiresAt: license.expiresAt
+  });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log("RYXX server running on " + PORT);
+app.listen(PORT, "0.0.0.0", () => {
+  console.log("RYXX License API running on port " + PORT);
 });
-         
