@@ -18,7 +18,9 @@ const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
 
+// =====================================
 // DATABASE SETUP
+// =====================================
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS licenses (
@@ -30,8 +32,6 @@ CREATE TABLE IF NOT EXISTS licenses (
 );
 `);
 
-// Migrate existing databases safely.
-
 const columns = db.prepare(
     "PRAGMA table_info(licenses)"
 ).all().map(c => c.name);
@@ -42,8 +42,6 @@ if (!columns.includes("max_devices")) {
         ADD COLUMN max_devices INTEGER NOT NULL DEFAULT 1
     `);
 }
-
-// Multiple devices per license.
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS license_devices (
@@ -68,7 +66,28 @@ WHERE device_id IS NOT NULL
 AND device_id != '';
 `);
 
+// NEW: USER PROFILES
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS user_profiles (
+    license_key TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+
+    PRIMARY KEY (license_key, device_id),
+
+    FOREIGN KEY (license_key)
+        REFERENCES licenses(key)
+        ON DELETE CASCADE
+);
+`);
+
+// =====================================
 // HELPERS
+// =====================================
 
 function adminAuth(req, res, next) {
     if (req.headers.authorization !== ADMIN_SECRET) {
@@ -98,7 +117,17 @@ function getDevices(key) {
     `).all(key);
 }
 
+function validOptionalText(value, maxLength) {
+    return value === undefined ||
+        (
+            typeof value === "string" &&
+            value.length <= maxLength
+        );
+}
+
+// =====================================
 // PUBLIC ROUTES
+// =====================================
 
 app.get("/", (req, res) => {
     res.send("RYXX License Server is running!");
@@ -111,17 +140,23 @@ app.get("/health", (req, res) => {
     });
 });
 
+// =====================================
 // OWNER DASHBOARD
+// =====================================
 
 app.get("/admin", (req, res) => {
+
     res.type("html").send(`
 <!DOCTYPE html>
 <html>
 <head>
+
 <meta name="viewport" content="width=device-width, initial-scale=1">
+
 <title>RYXX OWNER DASHBOARD</title>
 
 <style>
+
 * {
     box-sizing: border-box;
 }
@@ -263,15 +298,20 @@ th {
     font-size: 11px;
     padding: 20px;
 }
+
 </style>
 </head>
 
 <body>
 
 <h2>♛ RYXX OWNER</h2>
-<p class="subtitle">ULTIMATE LICENSE CONTROL CENTER</p>
+
+<p class="subtitle">
+ULTIMATE LICENSE CONTROL CENTER
+</p>
 
 <div class="card" id="login">
+
     <h3>OWNER LOGIN</h3>
 
     <input
@@ -283,32 +323,40 @@ th {
     <button onclick="login()">LOGIN</button>
 
     <p id="message" class="small"></p>
+
 </div>
 
 <div id="dashboard">
 
     <div class="card">
+
         <h3>GENERATE LICENSE</h3>
 
         <label class="small">LICENSE DURATION</label>
 
         <select id="days">
+
             <option value="1">1 Day</option>
             <option value="7">7 Days</option>
             <option value="30" selected>30 Days</option>
             <option value="365">365 Days</option>
             <option value="0">Lifetime</option>
+
         </select>
 
-        <label class="small">MAXIMUM DEVICES PER KEY</label>
+        <label class="small">
+        MAXIMUM DEVICES PER KEY
+        </label>
 
         <select id="maxDevices">
+
             <option value="1">1 Device</option>
             <option value="5">5 Devices</option>
             <option value="10">10 Devices</option>
             <option value="20">20 Devices</option>
             <option value="50">50 Devices</option>
             <option value="0">Unlimited Devices</option>
+
         </select>
 
         <button onclick="createLicense()">
@@ -316,9 +364,11 @@ th {
         </button>
 
         <p id="generated"></p>
+
     </div>
 
     <div class="card">
+
         <h3>LICENSE MANAGEMENT</h3>
 
         <button onclick="loadLicenses()" class="secondary">
@@ -326,7 +376,9 @@ th {
         </button>
 
         <div style="overflow-x:auto">
+
             <table>
+
                 <thead>
                     <tr>
                         <th>KEY</th>
@@ -338,14 +390,64 @@ th {
                 </thead>
 
                 <tbody id="licenses"></tbody>
+
             </table>
+
         </div>
+
+    </div>
+
+    <!-- NEW USERS SECTION -->
+
+    <div class="card">
+
+        <h3>USER MANAGEMENT</h3>
+
+        <p class="small">
+        USERS WHO HAVE ACTIVATED THEIR RYXX LICENSE
+        </p>
+
+        <button
+            onclick="loadUsers()"
+            class="secondary"
+        >
+            REFRESH USERS
+        </button>
+
+        <div style="overflow-x:auto">
+
+            <table>
+
+                <thead>
+                    <tr>
+                        <th>USERNAME</th>
+                        <th>EMAIL</th>
+                        <th>LICENSE KEY</th>
+                        <th>DEVICE ID</th>
+                        <th>FIRST SEEN</th>
+                        <th>LAST SEEN</th>
+                        <th>STATUS</th>
+                    </tr>
+                </thead>
+
+                <tbody id="users"></tbody>
+
+            </table>
+
+        </div>
+
+        <p class="small">
+        Usernames and emails appear only when voluntarily
+        provided by the user in the RYXX activation screen.
+        Passwords are never collected.
+        </p>
+
     </div>
 
 </div>
 
 <div class="footer">
-    RYXX PREMIUM • POWERED BY RYXX
+RYXX PREMIUM • POWERED BY RYXX
 </div>
 
 <script>
@@ -361,6 +463,7 @@ async function api(url, options = {}) {
     };
 
     const response = await fetch(url, options);
+
     const data = await response.json();
 
     if (!response.ok) {
@@ -382,11 +485,13 @@ async function login() {
 
         document.getElementById("dashboard").style.display = "block";
 
-        loadLicenses();
+        await loadLicenses();
+        await loadUsers();
 
     } catch (e) {
 
         document.getElementById("message").textContent = e.message;
+
         secret = "";
     }
 }
@@ -486,8 +591,6 @@ async function loadLicenses() {
 
             tbody.appendChild(row);
 
-            // DEVICE MANAGEMENT ROW
-
             const deviceRow = document.createElement("tr");
 
             const deviceCell = document.createElement("td");
@@ -553,6 +656,70 @@ async function loadLicenses() {
             deviceRow.hidden = true;
 
             tbody.appendChild(deviceRow);
+
+        });
+
+    } catch (e) {
+
+        alert(e.message);
+    }
+}
+
+// NEW: LOAD USERS
+
+async function loadUsers() {
+
+    try {
+
+        const data = await api("/admin/users");
+
+        const tbody = document.getElementById("users");
+
+        tbody.replaceChildren();
+
+        if (data.users.length === 0) {
+
+            const row = document.createElement("tr");
+            const cell = document.createElement("td");
+
+            cell.colSpan = 7;
+            cell.textContent = "No user profiles yet.";
+
+            row.appendChild(cell);
+            tbody.appendChild(row);
+
+            return;
+        }
+
+        data.users.forEach(user => {
+
+            const row = document.createElement("tr");
+
+            function addCell(value) {
+
+                const cell = document.createElement("td");
+
+                cell.textContent = value || "Not provided";
+
+                row.appendChild(cell);
+            }
+
+            addCell(user.username);
+            addCell(user.email);
+            addCell(user.licenseKey);
+            addCell(user.deviceId);
+
+            addCell(user.firstSeen
+                ? new Date(user.firstSeen).toLocaleString()
+                : "");
+
+            addCell(user.lastSeen
+                ? new Date(user.lastSeen).toLocaleString()
+                : "");
+
+            addCell(user.status);
+
+            tbody.appendChild(row);
         });
 
     } catch (e) {
@@ -576,6 +743,7 @@ async function removeDevice(key, deviceId) {
         });
 
         await loadLicenses();
+        await loadUsers();
 
     } catch (e) {
 
@@ -595,6 +763,7 @@ async function revokeLicense(key) {
         });
 
         await loadLicenses();
+        await loadUsers();
 
     } catch (e) {
 
@@ -609,7 +778,9 @@ async function revokeLicense(key) {
     `);
 });
 
-// ADMIN LIST
+// =====================================
+// ADMIN LICENSE LIST
+// =====================================
 
 app.get("/admin/licenses", adminAuth, (req, res) => {
 
@@ -655,13 +826,66 @@ app.get("/admin/licenses", adminAuth, (req, res) => {
     });
 });
 
-// ADMIN CREATE
+// =====================================
+// NEW: ADMIN USER LIST
+// =====================================
+
+app.get("/admin/users", adminAuth, (req, res) => {
+
+    const rows = db.prepare(`
+        SELECT
+            u.license_key,
+            u.device_id,
+            u.username,
+            u.email,
+            u.first_seen,
+            u.last_seen,
+            l.active,
+            l.expires_at
+        FROM user_profiles u
+        INNER JOIN licenses l
+            ON l.key = u.license_key
+        ORDER BY u.last_seen DESC
+    `).all();
+
+    const users = rows.map(user => {
+
+        const expired = user.expires_at !== null &&
+            Date.now() >= user.expires_at;
+
+        const status = !user.active
+            ? "REVOKED"
+            : expired
+                ? "EXPIRED"
+                : "ACTIVE";
+
+        return {
+            username: user.username,
+            email: user.email,
+            licenseKey: user.license_key,
+            deviceId: user.device_id,
+            firstSeen: user.first_seen,
+            lastSeen: user.last_seen,
+            status
+        };
+    });
+
+    res.json({
+        success: true,
+        total: users.length,
+        users
+    });
+});
+
+// =====================================
+// ADMIN CREATE LICENSE
+// =====================================
 
 app.post("/admin/create", adminAuth, (req, res) => {
 
-    const days = Number(req.body.days);
+    const days = Number(req.body?.days);
 
-    const maxDevices = Number(req.body.maxDevices);
+    const maxDevices = Number(req.body?.maxDevices);
 
     if (!Number.isInteger(days) ||
         days < 0 || days > 3650) {
@@ -714,12 +938,14 @@ app.post("/admin/create", adminAuth, (req, res) => {
     });
 });
 
+// =====================================
 // ADMIN REMOVE DEVICE
+// =====================================
 
 app.post("/admin/remove-device", adminAuth, (req, res) => {
 
-    const key = req.body.key;
-    const deviceId = req.body.deviceId;
+    const key = req.body?.key;
+    const deviceId = req.body?.deviceId;
 
     if (typeof key !== "string" ||
         typeof deviceId !== "string" ||
@@ -732,11 +958,14 @@ app.post("/admin/remove-device", adminAuth, (req, res) => {
         });
     }
 
+    const cleanKey = key.trim();
+    const cleanDevice = deviceId.trim();
+
     const result = db.prepare(`
         DELETE FROM license_devices
         WHERE license_key = ?
         AND device_id = ?
-    `).run(key.trim(), deviceId.trim());
+    `).run(cleanKey, cleanDevice);
 
     if (!result.changes) {
 
@@ -746,18 +975,28 @@ app.post("/admin/remove-device", adminAuth, (req, res) => {
         });
     }
 
+    // Remove the associated profile too.
+
+    db.prepare(`
+        DELETE FROM user_profiles
+        WHERE license_key = ?
+        AND device_id = ?
+    `).run(cleanKey, cleanDevice);
+
     res.json({
         success: true,
         message: "Device removed successfully",
-        remainingDevices: getDeviceCount(key.trim())
+        remainingDevices: getDeviceCount(cleanKey)
     });
 });
 
+// =====================================
 // ADMIN REVOKE
+// =====================================
 
 app.post("/admin/revoke", adminAuth, (req, res) => {
 
-    const key = req.body.key;
+    const key = req.body?.key;
 
     if (typeof key !== "string" || !key.trim()) {
 
@@ -785,10 +1024,16 @@ app.post("/admin/revoke", adminAuth, (req, res) => {
     });
 });
 
+// =====================================
 // VERIFY LICENSE
-// Existing Android MainActivity request remains compatible.
+// =====================================
 
-const verifyLicense = db.transaction((key, deviceId) => {
+const verifyLicense = db.transaction((
+    key,
+    deviceId,
+    username,
+    email
+) => {
 
     const license = db.prepare(
         "SELECT * FROM licenses WHERE key = ?"
@@ -841,6 +1086,46 @@ const verifyLicense = db.transaction((key, deviceId) => {
         `).run(key, deviceId, Date.now());
     }
 
+    const now = Date.now();
+
+    // Save or update the voluntarily supplied profile.
+
+    db.prepare(`
+        INSERT INTO user_profiles (
+            license_key,
+            device_id,
+            username,
+            email,
+            first_seen,
+            last_seen
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+
+        ON CONFLICT (license_key, device_id)
+        DO UPDATE SET
+
+            username = CASE
+                WHEN excluded.username != ''
+                THEN excluded.username
+                ELSE user_profiles.username
+            END,
+
+            email = CASE
+                WHEN excluded.email != ''
+                THEN excluded.email
+                ELSE user_profiles.email
+            END,
+
+            last_seen = excluded.last_seen
+    `).run(
+        key,
+        deviceId,
+        username || "",
+        email || "",
+        now,
+        now
+    );
+
     return {
         success: true,
         status: 200,
@@ -850,10 +1135,17 @@ const verifyLicense = db.transaction((key, deviceId) => {
 
 });
 
+// =====================================
+// PUBLIC VERIFY ENDPOINT
+// =====================================
+
 app.post("/verify", (req, res) => {
 
-    const key = req.body.key;
-    const deviceId = req.body.deviceId;
+    const key = req.body?.key;
+    const deviceId = req.body?.deviceId;
+
+    const username = req.body?.username;
+    const email = req.body?.email;
 
     if (typeof key !== "string" ||
         typeof deviceId !== "string" ||
@@ -866,11 +1158,37 @@ app.post("/verify", (req, res) => {
         });
     }
 
+    if (!validOptionalText(username, 40) ||
+        !validOptionalText(email, 254)) {
+
+        return res.status(400).json({
+            success: false,
+            message: "Invalid username or email"
+        });
+    }
+
+    const cleanUsername =
+        typeof username === "string" ? username.trim() : "";
+
+    const cleanEmail =
+        typeof email === "string" ? email.trim().toLowerCase() : "";
+
+    if (cleanEmail &&
+        !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(cleanEmail)) {
+
+        return res.status(400).json({
+            success: false,
+            message: "Invalid email address"
+        });
+    }
+
     try {
 
         const result = verifyLicense(
             key.trim(),
-            deviceId.trim()
+            deviceId.trim(),
+            cleanUsername,
+            cleanEmail
         );
 
         if (!result.success) {
@@ -898,10 +1216,14 @@ app.post("/verify", (req, res) => {
     }
 });
 
+// =====================================
 // START SERVER
+// =====================================
 
 app.listen(PORT, "0.0.0.0", () => {
+
     console.log(
         "RYXX License API running on port " + PORT
     );
+
 });
