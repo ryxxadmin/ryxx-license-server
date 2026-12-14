@@ -11,1219 +11,876 @@ const ADMIN_SECRET = process.env.ADMIN_SECRET;
 const DB_PATH = process.env.DB_PATH || "./ryxx.sqlite3";
 
 if (!ADMIN_SECRET) {
-    throw new Error("ADMIN_SECRET is required");
+  throw new Error("ADMIN_SECRET environment variable is required");
 }
 
 const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
 
-// =====================================
-// DATABASE SETUP
-// =====================================
+function hasColumn(table, column) {
+  return db.prepare(`PRAGMA table_info(${table})`)
+    .all()
+    .some(c => c.name === column);
+}
+
+function addColumn(table, column, definition) {
+  if (!hasColumn(table, column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+/* DATABASE TABLES */
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS licenses (
-    key TEXT PRIMARY KEY,
-    device_id TEXT,
-    expires_at INTEGER,
-    active INTEGER DEFAULT 1,
-    created_at INTEGER NOT NULL
+  key TEXT PRIMARY KEY,
+  device_id TEXT,
+  expires_at INTEGER,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
 );
-`);
 
-const columns = db.prepare(
-    "PRAGMA table_info(licenses)"
-).all().map(c => c.name);
-
-if (!columns.includes("max_devices")) {
-    db.exec(`
-        ALTER TABLE licenses
-        ADD COLUMN max_devices INTEGER NOT NULL DEFAULT 1
-    `);
-}
-
-db.exec(`
 CREATE TABLE IF NOT EXISTS license_devices (
-    license_key TEXT NOT NULL,
-    device_id TEXT NOT NULL,
-    activated_at INTEGER NOT NULL,
-    PRIMARY KEY (license_key, device_id),
-    FOREIGN KEY (license_key)
-        REFERENCES licenses(key)
-        ON DELETE CASCADE
+  license_key TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  activated_at INTEGER,
+  paused_at INTEGER,
+  PRIMARY KEY (license_key, device_id),
+  FOREIGN KEY (license_key)
+    REFERENCES licenses(key)
+    ON DELETE CASCADE
 );
-`);
 
-// Migrate existing activated devices.
-
-db.exec(`
-INSERT OR IGNORE INTO license_devices
-(license_key, device_id, activated_at)
-SELECT key, device_id, created_at
-FROM licenses
-WHERE device_id IS NOT NULL
-AND device_id != '';
-`);
-
-// NEW: USER PROFILES
-
-db.exec(`
 CREATE TABLE IF NOT EXISTS user_profiles (
-    license_key TEXT NOT NULL,
-    device_id TEXT NOT NULL,
-    username TEXT NOT NULL DEFAULT '',
-    email TEXT NOT NULL DEFAULT '',
-    first_seen INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL,
-
-    PRIMARY KEY (license_key, device_id),
-
-    FOREIGN KEY (license_key)
-        REFERENCES licenses(key)
-        ON DELETE CASCADE
+  license_key TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  username TEXT,
+  email TEXT,
+  first_seen INTEGER NOT NULL DEFAULT 0,
+  last_seen INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (license_key, device_id)
 );
 `);
 
-// =====================================
-// HELPERS
-// =====================================
+/* DATABASE MIGRATIONS */
 
-function adminAuth(req, res, next) {
-    if (req.headers.authorization !== ADMIN_SECRET) {
-        return res.status(401).json({
-            success: false,
-            message: "Unauthorized admin"
-        });
+addColumn("licenses", "max_devices", "INTEGER NOT NULL DEFAULT 1");
+addColumn("licenses", "paused_at", "INTEGER");
+addColumn("licenses", "paused_total_ms", "INTEGER NOT NULL DEFAULT 0");
+
+addColumn("license_devices", "activated_at", "INTEGER");
+addColumn("license_devices", "paused_at", "INTEGER");
+
+addColumn("user_profiles", "username", "TEXT");
+addColumn("user_profiles", "email", "TEXT");
+addColumn("user_profiles", "first_seen", "INTEGER NOT NULL DEFAULT 0");
+addColumn("user_profiles", "last_seen", "INTEGER NOT NULL DEFAULT 0");
+
+/* Support older device table timestamp column */
+if (hasColumn("license_devices", "created_at")) {
+  db.exec(`
+    UPDATE license_devices
+    SET activated_at = COALESCE(activated_at, created_at)
+  `);
+}
+
+/* Migrate old single-device license records */
+if (hasColumn("licenses", "device_id")) {
+  const oldDevices = db.prepare(`
+    SELECT key, device_id, created_at
+    FROM licenses
+    WHERE device_id IS NOT NULL AND device_id != ''
+  `).all();
+
+  const migrate = db.transaction(() => {
+    for (const item of oldDevices) {
+      const columns = ["license_key", "device_id", "activated_at"];
+      const values = ["?", "?", "?"];
+      const params = [
+        item.key,
+        item.device_id,
+        item.created_at || Date.now()
+      ];
+
+      if (hasColumn("license_devices", "created_at")) {
+        columns.push("created_at");
+        values.push("?");
+        params.push(item.created_at || Date.now());
+      }
+
+      db.prepare(`
+        INSERT OR IGNORE INTO license_devices
+          (${columns.join(",")})
+        VALUES (${values.join(",")})
+      `).run(...params);
     }
+  });
 
-    next();
+  migrate();
 }
 
-function getDeviceCount(key) {
-    return db.prepare(`
-        SELECT COUNT(*) AS total
-        FROM license_devices
-        WHERE license_key = ?
-    `).get(key).total;
+/* HELPERS */
+
+function now() {
+  return Date.now();
 }
 
-function getDevices(key) {
-    return db.prepare(`
-        SELECT device_id, activated_at
-        FROM license_devices
-        WHERE license_key = ?
-        ORDER BY activated_at ASC
-    `).all(key);
+function makeKey() {
+  return "RYXX-" +
+    crypto.randomBytes(3).toString("hex").toUpperCase() + "-" +
+    crypto.randomBytes(3).toString("hex").toUpperCase() + "-" +
+    crypto.randomBytes(3).toString("hex").toUpperCase();
 }
 
-function validOptionalText(value, maxLength) {
-    return value === undefined ||
-        (
-            typeof value === "string" &&
-            value.length <= maxLength
-        );
+function isExpired(expiresAt, pausedTotal = 0) {
+  if (expiresAt === null || expiresAt === undefined) {
+    return false;
+  }
+
+  return now() >= expiresAt + pausedTotal;
 }
 
-// =====================================
-// PUBLIC ROUTES
-// =====================================
+function remainingTime(license) {
+  if (license.expires_at === null) return null;
 
-app.get("/", (req, res) => {
-    res.send("RYXX License Server is running!");
-});
+  let pausedTotal = license.paused_total_ms || 0;
+
+  if (license.paused_at) {
+    pausedTotal += now() - license.paused_at;
+  }
+
+  return Math.max(
+    0,
+    license.expires_at + pausedTotal - now()
+  );
+}
+
+function requireAdmin(req, res, next) {
+  const supplied = req.get("x-admin-secret") || "";
+
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(ADMIN_SECRET);
+
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({
+      success: false,
+      message: "Unauthorized"
+    });
+  }
+
+  next();
+}
+
+function insertDevice(key, deviceId, timestamp) {
+  const columns = [
+    "license_key",
+    "device_id",
+    "activated_at"
+  ];
+
+  const values = ["?", "?", "?"];
+  const params = [key, deviceId, timestamp];
+
+  /* Older databases may require created_at too */
+  if (hasColumn("license_devices", "created_at")) {
+    columns.push("created_at");
+    values.push("?");
+    params.push(timestamp);
+  }
+
+  db.prepare(`
+    INSERT INTO license_devices
+      (${columns.join(",")})
+    VALUES (${values.join(",")})
+  `).run(...params);
+}
+
+/* HEALTH */
 
 app.get("/health", (req, res) => {
-    res.json({
-        success: true,
-        message: "RYXX API online"
-    });
+  res.json({
+    success: true,
+    server: "RYXX LICENSE SERVER",
+    status: "ONLINE"
+  });
 });
 
-// =====================================
-// OWNER DASHBOARD
-// =====================================
+/* OWNER DASHBOARD */
 
-app.get("/admin", (req, res) => {
-
-    res.type("html").send(`
+app.get("/", (req, res) => {
+  res.type("html").send(`
 <!DOCTYPE html>
 <html>
 <head>
-
-<meta name="viewport" content="width=device-width, initial-scale=1">
-
-<title>RYXX OWNER DASHBOARD</title>
-
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RYXX OWNER</title>
 <style>
-
-* {
-    box-sizing: border-box;
-}
-
-body {
-    background: #08080d;
-    color: white;
-    font-family: Arial, sans-serif;
-    padding: 15px;
-    margin: 0;
-}
-
-h2 {
-    color: #f21d45;
-    text-align: center;
-    letter-spacing: 2px;
-}
-
-h3 {
-    color: #ff3159;
-}
-
-.subtitle {
-    text-align: center;
-    color: #999;
-    font-size: 12px;
-    margin-bottom: 25px;
-}
-
-.card {
-    background: #151018;
-    border: 1px solid #591326;
-    padding: 18px;
-    border-radius: 13px;
-    margin-bottom: 16px;
-    box-shadow: 0 0 12px rgba(235,25,65,.08);
-}
-
-input, select, button {
-    padding: 13px;
-    margin: 6px 0;
-    width: 100%;
-    border-radius: 8px;
-    box-sizing: border-box;
-    font-size: 14px;
-}
-
-input, select {
-    background: #09090e;
-    color: white;
-    border: 1px solid #592035;
-}
-
-button {
-    background: #d91640;
-    color: white;
-    border: none;
-    font-weight: bold;
-    cursor: pointer;
-}
-
-button:disabled {
-    opacity: .5;
-}
-
-button:active {
-    opacity: .8;
-}
-
-.secondary {
-    background: #29202a;
-    border: 1px solid #6b263b;
-}
-
-.revoke {
-    background: #741327;
-}
-
-.remove {
-    background: #8b2636;
-    font-size: 11px;
-    padding: 8px;
-}
-
-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-    min-width: 570px;
-}
-
-td, th {
-    border-bottom: 1px solid #40202c;
-    padding: 11px 7px;
-    text-align: left;
-    overflow-wrap: anywhere;
-}
-
-th {
-    color: #ff5978;
-}
-
-.small {
-    color: #aaa;
-    font-size: 11px;
-}
-
-.counter {
-    color: #ff5475;
-    font-weight: bold;
-}
-
-#dashboard {
-    display: none;
-}
-
-#generated {
-    color: #ff5475;
-    overflow-wrap: anywhere;
-    font-weight: bold;
-}
-
-.device-box {
-    background: #0d0b11;
-    border: 1px solid #512035;
-    padding: 12px;
-    border-radius: 9px;
-    margin: 5px 0 12px;
-}
-
-.device-item {
-    border-bottom: 1px solid #38202a;
-    padding: 10px 0;
-}
-
-.footer {
-    text-align: center;
-    color: #a33b53;
-    font-size: 11px;
-    padding: 20px;
-}
-
+*{box-sizing:border-box}
+body{margin:0;background:#0c1016;color:#eaf2f5;font-family:Arial,sans-serif}
+header{padding:20px;background:#17212b;border-bottom:1px solid #29414a}
+h1{margin:0;color:#68dccf}
+small{color:#aab4bc}
+main{padding:15px;max-width:1100px;margin:auto}
+.card{background:#17212b;border:1px solid #29414a;border-radius:12px;padding:15px;margin:12px 0}
+input,select,button{width:100%;padding:12px;margin:6px 0;border-radius:8px;border:1px solid #40515c;background:#0c1016;color:white}
+button{background:#68dccf;color:#071114;font-weight:bold;border:0}
+button.danger{background:#a83245;color:white}
+button.secondary{background:#40515c;color:white}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.stat{background:#0c1016;padding:12px;border-radius:8px}
+.stat b{display:block;font-size:23px;color:#68dccf}
+.item{border-top:1px solid #40515c;padding:12px 0;overflow-wrap:anywhere}
+.actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.actions button{font-size:12px}
+.muted{color:#aab4bc;font-size:12px}
 </style>
 </head>
-
 <body>
-
-<h2>♛ RYXX OWNER</h2>
-
-<p class="subtitle">
-ULTIMATE LICENSE CONTROL CENTER
-</p>
-
-<div class="card" id="login">
-
-    <h3>OWNER LOGIN</h3>
-
-    <input
-        id="password"
-        type="password"
-        placeholder="Enter ADMIN_SECRET"
-    >
-
-    <button onclick="login()">LOGIN</button>
-
-    <p id="message" class="small"></p>
-
+<header>
+<h1>RYXX OWNER</h1>
+<small>ULTIMATE LICENSE CONTROL CENTER</small>
+</header>
+<main>
+<div class="card">
+<h3>Owner Login</h3>
+<input id="secret" type="password" placeholder="Admin secret">
+<button onclick="login()">CONNECT</button>
+<div id="message" class="muted"></div>
 </div>
 
-<div id="dashboard">
-
-    <div class="card">
-
-        <h3>GENERATE LICENSE</h3>
-
-        <label class="small">LICENSE DURATION</label>
-
-        <select id="days">
-
-            <option value="1">1 Day</option>
-            <option value="7">7 Days</option>
-            <option value="30" selected>30 Days</option>
-            <option value="365">365 Days</option>
-            <option value="0">Lifetime</option>
-
-        </select>
-
-        <label class="small">
-        MAXIMUM DEVICES PER KEY
-        </label>
-
-        <select id="maxDevices">
-
-            <option value="1">1 Device</option>
-            <option value="5">5 Devices</option>
-            <option value="10">10 Devices</option>
-            <option value="20">20 Devices</option>
-            <option value="50">50 Devices</option>
-            <option value="0">Unlimited Devices</option>
-
-        </select>
-
-        <button onclick="createLicense()">
-            GENERATE KEY
-        </button>
-
-        <p id="generated"></p>
-
-    </div>
-
-    <div class="card">
-
-        <h3>LICENSE MANAGEMENT</h3>
-
-        <button onclick="loadLicenses()" class="secondary">
-            REFRESH LICENSES
-        </button>
-
-        <div style="overflow-x:auto">
-
-            <table>
-
-                <thead>
-                    <tr>
-                        <th>KEY</th>
-                        <th>STATUS</th>
-                        <th>DEVICES</th>
-                        <th>EXPIRY</th>
-                        <th>ACTION</th>
-                    </tr>
-                </thead>
-
-                <tbody id="licenses"></tbody>
-
-            </table>
-
-        </div>
-
-    </div>
-
-    <!-- NEW USERS SECTION -->
-
-    <div class="card">
-
-        <h3>USER MANAGEMENT</h3>
-
-        <p class="small">
-        USERS WHO HAVE ACTIVATED THEIR RYXX LICENSE
-        </p>
-
-        <button
-            onclick="loadUsers()"
-            class="secondary"
-        >
-            REFRESH USERS
-        </button>
-
-        <div style="overflow-x:auto">
-
-            <table>
-
-                <thead>
-                    <tr>
-                        <th>USERNAME</th>
-                        <th>EMAIL</th>
-                        <th>LICENSE KEY</th>
-                        <th>DEVICE ID</th>
-                        <th>FIRST SEEN</th>
-                        <th>LAST SEEN</th>
-                        <th>STATUS</th>
-                    </tr>
-                </thead>
-
-                <tbody id="users"></tbody>
-
-            </table>
-
-        </div>
-
-        <p class="small">
-        Usernames and emails appear only when voluntarily
-        provided by the user in the RYXX activation screen.
-        Passwords are never collected.
-        </p>
-
-    </div>
-
+<div id="panel" style="display:none">
+<div class="card">
+<h3>License Overview</h3>
+<div class="grid">
+<div class="stat"><b id="total">0</b>Total Keys</div>
+<div class="stat"><b id="active">0</b>Active Keys</div>
+<div class="stat"><b id="paused">0</b>Paused Keys</div>
+<div class="stat"><b id="users">0</b>Registered Devices</div>
+</div>
 </div>
 
-<div class="footer">
-RYXX PREMIUM • POWERED BY RYXX
+<div class="card">
+<h3>Create License</h3>
+<input id="days" type="number" min="0" value="30" placeholder="Days (0 = lifetime)">
+<select id="maxDevices">
+<option value="1">1 PC</option>
+<option value="2">2 PCs</option>
+<option value="5">5 PCs</option>
+<option value="10">10 PCs</option>
+<option value="20">20 PCs</option>
+<option value="50">50 PCs</option>
+<option value="0">Unlimited PCs</option>
+</select>
+<button onclick="createKey()">GENERATE KEY</button>
+<div id="newKey"></div>
 </div>
+
+<div class="card">
+<h3>License Keys</h3>
+<button class="secondary" onclick="loadAll()">REFRESH DATA</button>
+<div id="licenses"></div>
+</div>
+
+<div class="card">
+<h3>Registered Users / HWID</h3>
+<div id="userList"></div>
+</div>
+</div>
+</main>
 
 <script>
-
 let secret = "";
 
-async function api(url, options = {}) {
+function el(id) {
+  return document.getElementById(id);
+}
 
-    options.headers = {
-        ...options.headers,
-        "Content-Type": "application/json",
-        "Authorization": secret
-    };
-
-    const response = await fetch(url, options);
-
-    const data = await response.json();
-
-    if (!response.ok) {
-        throw new Error(data.message || "Request failed");
+async function api(path, method="GET", body=null) {
+  const options = {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      "x-admin-secret": secret
     }
+  };
 
-    return data;
+  if (body) options.body = JSON.stringify(body);
+
+  const response = await fetch(path, options);
+  const data = await response.json();
+
+  if (!response.ok) {
+    throw new Error(data.message || "Request failed");
+  }
+
+  return data;
 }
 
 async function login() {
+  secret = el("secret").value;
 
-    secret = document.getElementById("password").value;
-
-    try {
-
-        await api("/admin/licenses");
-
-        document.getElementById("login").style.display = "none";
-
-        document.getElementById("dashboard").style.display = "block";
-
-        await loadLicenses();
-        await loadUsers();
-
-    } catch (e) {
-
-        document.getElementById("message").textContent = e.message;
-
-        secret = "";
-    }
+  try {
+    await api("/admin/licenses");
+    el("panel").style.display = "block";
+    el("message").textContent = "Connected";
+    await loadAll();
+  } catch (e) {
+    el("message").textContent = e.message;
+  }
 }
 
-async function createLicense() {
+async function loadAll() {
+  try {
+    const data = await api("/admin/licenses");
+    const users = await api("/admin/users");
 
-    try {
+    el("total").textContent = data.total;
+    el("active").textContent = data.active;
+    el("paused").textContent = data.paused;
+    el("users").textContent = users.length;
 
-        const days = Number(
-            document.getElementById("days").value
-        );
+    el("licenses").innerHTML = data.licenses.map(x => \`
+      <div class="item">
+        <b>\${x.key}</b>
+        <div class="muted">Status: \${x.status}</div>
+        <div class="muted">Expires: \${x.expiresAt ? new Date(x.expiresAt).toLocaleString() : "LIFETIME"}</div>
+        <div class="muted">Devices: \${x.deviceCount}/\${x.maxDevices === 0 ? "Unlimited" : x.maxDevices}</div>
+        <div class="actions">
+          <button onclick="keyAction('\${x.key}','\${x.paused ? 'resume' : 'pause'}')">\${x.paused ? 'RESUME' : 'PAUSE'}</button>
+          <button class="danger" onclick="keyAction('\${x.key}','revoke')">REVOKE</button>
+        </div>
+      </div>
+    \`).join("");
 
-        const maxDevices = Number(
-            document.getElementById("maxDevices").value
-        );
-
-        const data = await api("/admin/create", {
-            method: "POST",
-            body: JSON.stringify({
-                days,
-                maxDevices
-            })
-        });
-
-        document.getElementById("generated").textContent =
-            "NEW KEY: " + data.key;
-
-        await loadLicenses();
-
-    } catch (e) {
-
-        alert(e.message);
-    }
+    el("userList").innerHTML = users.map(x => \`
+      <div class="item">
+        <b>\${escapeHtml(x.username || "Unknown user")}</b>
+        <div class="muted">Key: \${escapeHtml(x.key)}</div>
+        <div class="muted">HWID: \${escapeHtml(x.deviceId)}</div>
+        <div class="muted">Status: \${escapeHtml(x.status)}</div>
+        <div class="muted">Last seen: \${new Date(x.lastSeen).toLocaleString()}</div>
+        <div class="actions">
+          <button onclick="deviceAction('\${encodeURIComponent(x.key)}','\${encodeURIComponent(x.deviceId)}','\${x.paused ? 'resume' : 'pause'}')">\${x.paused ? 'RESUME HWID' : 'PAUSE HWID'}</button>
+          <button class="danger" onclick="removeDevice('\${encodeURIComponent(x.key)}','\${encodeURIComponent(x.deviceId)}')">REMOVE HWID</button>
+        </div>
+      </div>
+    \`).join("");
+  } catch (e) {
+    el("message").textContent = e.message;
+  }
 }
 
-async function loadLicenses() {
-
-    try {
-
-        const data = await api("/admin/licenses");
-
-        const tbody = document.getElementById("licenses");
-
-        tbody.replaceChildren();
-
-        data.licenses.forEach(item => {
-
-            const row = document.createElement("tr");
-
-            const key = document.createElement("td");
-            key.textContent = item.key;
-
-            const status = document.createElement("td");
-            status.textContent = item.status;
-
-            const devices = document.createElement("td");
-
-            const limit = item.maxDevices === 0
-                ? "Unlimited"
-                : item.maxDevices;
-
-            devices.textContent =
-                item.deviceCount + " / " + limit;
-
-            devices.className = "counter";
-
-            const expiry = document.createElement("td");
-
-            expiry.textContent = item.expiresAt
-                ? new Date(item.expiresAt).toLocaleString()
-                : "Lifetime";
-
-            const action = document.createElement("td");
-
-            const view = document.createElement("button");
-
-            view.textContent = "DEVICES";
-            view.className = "secondary";
-
-            view.onclick = () => {
-                deviceRow.hidden = !deviceRow.hidden;
-            };
-
-            action.appendChild(view);
-
-            const revoke = document.createElement("button");
-
-            revoke.textContent = "REVOKE";
-            revoke.className = "revoke";
-            revoke.disabled = !item.active;
-
-            revoke.onclick = () => revokeLicense(item.key);
-
-            action.appendChild(revoke);
-
-            row.append(key, status, devices, expiry, action);
-
-            tbody.appendChild(row);
-
-            const deviceRow = document.createElement("tr");
-
-            const deviceCell = document.createElement("td");
-
-            deviceCell.colSpan = 5;
-
-            const box = document.createElement("div");
-
-            box.className = "device-box";
-
-            const heading = document.createElement("h3");
-
-            heading.textContent = "ACTIVATED DEVICES";
-
-            box.appendChild(heading);
-
-            if (item.devices.length === 0) {
-
-                const empty = document.createElement("p");
-
-                empty.textContent = "No devices activated yet.";
-                empty.className = "small";
-
-                box.appendChild(empty);
-
-            } else {
-
-                item.devices.forEach(device => {
-
-                    const deviceItem = document.createElement("div");
-
-                    deviceItem.className = "device-item";
-
-                    const id = document.createElement("p");
-
-                    id.textContent = "DEVICE: " + device.deviceId;
-
-                    const date = document.createElement("p");
-
-                    date.textContent =
-                        "Activated: " +
-                        new Date(device.activatedAt).toLocaleString();
-
-                    date.className = "small";
-
-                    const remove = document.createElement("button");
-
-                    remove.textContent = "REMOVE DEVICE";
-                    remove.className = "remove";
-
-                    remove.onclick = () =>
-                        removeDevice(item.key, device.deviceId);
-
-                    deviceItem.append(id, date, remove);
-
-                    box.appendChild(deviceItem);
-                });
-            }
-
-            deviceCell.appendChild(box);
-            deviceRow.appendChild(deviceCell);
-
-            deviceRow.hidden = true;
-
-            tbody.appendChild(deviceRow);
-
-        });
-
-    } catch (e) {
-
-        alert(e.message);
-    }
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({
+    "&":"&amp;",
+    "<":"&lt;",
+    ">":"&gt;",
+    '"':"&quot;",
+    "'":"&#39;"
+  })[c]);
 }
 
-// NEW: LOAD USERS
+async function createKey() {
+  try {
+    const result = await api("/admin/create", "POST", {
+      days: Number(el("days").value),
+      maxDevices: Number(el("maxDevices").value)
+    });
 
-async function loadUsers() {
+    el("newKey").textContent = "NEW KEY: " + result.key;
+    await loadAll();
+  } catch (e) {
+    alert(e.message);
+  }
+}
 
-    try {
+async function keyAction(key, action) {
+  if (!confirm(action.toUpperCase() + " " + key + "?")) return;
 
-        const data = await api("/admin/users");
+  try {
+    await api("/admin/" + action, "POST", {key});
+    await loadAll();
+  } catch (e) {
+    alert(e.message);
+  }
+}
 
-        const tbody = document.getElementById("users");
-
-        tbody.replaceChildren();
-
-        if (data.users.length === 0) {
-
-            const row = document.createElement("tr");
-            const cell = document.createElement("td");
-
-            cell.colSpan = 7;
-            cell.textContent = "No user profiles yet.";
-
-            row.appendChild(cell);
-            tbody.appendChild(row);
-
-            return;
-        }
-
-        data.users.forEach(user => {
-
-            const row = document.createElement("tr");
-
-            function addCell(value) {
-
-                const cell = document.createElement("td");
-
-                cell.textContent = value || "Not provided";
-
-                row.appendChild(cell);
-            }
-
-            addCell(user.username);
-            addCell(user.email);
-            addCell(user.licenseKey);
-            addCell(user.deviceId);
-
-            addCell(user.firstSeen
-                ? new Date(user.firstSeen).toLocaleString()
-                : "");
-
-            addCell(user.lastSeen
-                ? new Date(user.lastSeen).toLocaleString()
-                : "");
-
-            addCell(user.status);
-
-            tbody.appendChild(row);
-        });
-
-    } catch (e) {
-
-        alert(e.message);
-    }
+async function deviceAction(key, deviceId, action) {
+  try {
+    await api("/admin/" + action + "-device", "POST", {
+      key: decodeURIComponent(key),
+      deviceId: decodeURIComponent(deviceId)
+    });
+    await loadAll();
+  } catch (e) {
+    alert(e.message);
+  }
 }
 
 async function removeDevice(key, deviceId) {
+  if (!confirm("Remove this HWID?")) return;
 
-    if (!confirm("Remove this activated device?")) return;
-
-    try {
-
-        await api("/admin/remove-device", {
-            method: "POST",
-            body: JSON.stringify({
-                key,
-                deviceId
-            })
-        });
-
-        await loadLicenses();
-        await loadUsers();
-
-    } catch (e) {
-
-        alert(e.message);
-    }
+  try {
+    await api("/admin/remove-device", "POST", {
+      key: decodeURIComponent(key),
+      deviceId: decodeURIComponent(deviceId)
+    });
+    await loadAll();
+  } catch (e) {
+    alert(e.message);
+  }
 }
-
-async function revokeLicense(key) {
-
-    if (!confirm("Revoke this license?")) return;
-
-    try {
-
-        await api("/admin/revoke", {
-            method: "POST",
-            body: JSON.stringify({ key })
-        });
-
-        await loadLicenses();
-        await loadUsers();
-
-    } catch (e) {
-
-        alert(e.message);
-    }
-}
-
 </script>
-
 </body>
 </html>
-    `);
+  `);
 });
 
-// =====================================
-// ADMIN LICENSE LIST
-// =====================================
-
-app.get("/admin/licenses", adminAuth, (req, res) => {
-
-    const rows = db.prepare(`
-        SELECT * FROM licenses
-        ORDER BY created_at DESC
-    `).all();
-
-    const licenses = rows.map(item => {
-
-        const expired = item.expires_at !== null &&
-            Date.now() >= item.expires_at;
-
-        const devices = getDevices(item.key);
-
-        return {
-
-            key: item.key,
-
-            active: Boolean(item.active) && !expired,
-
-            status: !item.active ? "REVOKED" :
-                expired ? "EXPIRED" : "ACTIVE",
-
-            expiresAt: item.expires_at,
-
-            createdAt: item.created_at,
-
-            maxDevices: item.max_devices,
-
-            deviceCount: devices.length,
-
-            devices: devices.map(device => ({
-                deviceId: device.device_id,
-                activatedAt: device.activated_at
-            }))
-        };
-    });
-
-    res.json({
-        success: true,
-        licenses
-    });
-});
-
-// =====================================
-// NEW: ADMIN USER LIST
-// =====================================
-
-app.get("/admin/users", adminAuth, (req, res) => {
-
-    const rows = db.prepare(`
-        SELECT
-            u.license_key,
-            u.device_id,
-            u.username,
-            u.email,
-            u.first_seen,
-            u.last_seen,
-            l.active,
-            l.expires_at
-        FROM user_profiles u
-        INNER JOIN licenses l
-            ON l.key = u.license_key
-        ORDER BY u.last_seen DESC
-    `).all();
-
-    const users = rows.map(user => {
-
-        const expired = user.expires_at !== null &&
-            Date.now() >= user.expires_at;
-
-        const status = !user.active
-            ? "REVOKED"
-            : expired
-                ? "EXPIRED"
-                : "ACTIVE";
-
-        return {
-            username: user.username,
-            email: user.email,
-            licenseKey: user.license_key,
-            deviceId: user.device_id,
-            firstSeen: user.first_seen,
-            lastSeen: user.last_seen,
-            status
-        };
-    });
-
-    res.json({
-        success: true,
-        total: users.length,
-        users
-    });
-});
-
-// =====================================
-// ADMIN CREATE LICENSE
-// =====================================
-
-app.post("/admin/create", adminAuth, (req, res) => {
-
-    const days = Number(req.body?.days);
-
-    const maxDevices = Number(req.body?.maxDevices);
-
-    if (!Number.isInteger(days) ||
-        days < 0 || days > 3650) {
-
-        return res.status(400).json({
-            success: false,
-            message: "Invalid license duration"
-        });
-    }
-
-    if (!Number.isInteger(maxDevices) ||
-        maxDevices < 0 || maxDevices > 10000) {
-
-        return res.status(400).json({
-            success: false,
-            message: "Invalid device limit"
-        });
-    }
-
-    const key = "RYXX-" +
-        crypto.randomBytes(12).toString("hex").toUpperCase();
-
-    const expiresAt = days === 0
-        ? null
-        : Date.now() + days * 86400000;
-
-    db.prepare(`
-        INSERT INTO licenses
-        (
-            key,
-            device_id,
-            expires_at,
-            active,
-            created_at,
-            max_devices
-        )
-        VALUES (?, NULL, ?, 1, ?, ?)
-    `).run(
-        key,
-        expiresAt,
-        Date.now(),
-        maxDevices
-    );
-
-    res.json({
-        success: true,
-        key,
-        expiresAt,
-        maxDevices
-    });
-});
-
-// =====================================
-// ADMIN REMOVE DEVICE
-// =====================================
-
-app.post("/admin/remove-device", adminAuth, (req, res) => {
-
-    const key = req.body?.key;
-    const deviceId = req.body?.deviceId;
-
-    if (typeof key !== "string" ||
-        typeof deviceId !== "string" ||
-        !key.trim() ||
-        !deviceId.trim()) {
-
-        return res.status(400).json({
-            success: false,
-            message: "License key and device ID required"
-        });
-    }
-
-    const cleanKey = key.trim();
-    const cleanDevice = deviceId.trim();
-
-    const result = db.prepare(`
-        DELETE FROM license_devices
-        WHERE license_key = ?
-        AND device_id = ?
-    `).run(cleanKey, cleanDevice);
-
-    if (!result.changes) {
-
-        return res.status(404).json({
-            success: false,
-            message: "Device not found"
-        });
-    }
-
-    // Remove the associated profile too.
-
-    db.prepare(`
-        DELETE FROM user_profiles
-        WHERE license_key = ?
-        AND device_id = ?
-    `).run(cleanKey, cleanDevice);
-
-    res.json({
-        success: true,
-        message: "Device removed successfully",
-        remainingDevices: getDeviceCount(cleanKey)
-    });
-});
-
-// =====================================
-// ADMIN REVOKE
-// =====================================
-
-app.post("/admin/revoke", adminAuth, (req, res) => {
-
-    const key = req.body?.key;
-
-    if (typeof key !== "string" || !key.trim()) {
-
-        return res.status(400).json({
-            success: false,
-            message: "License key required"
-        });
-    }
-
-    const result = db.prepare(
-        "UPDATE licenses SET active = 0 WHERE key = ?"
-    ).run(key.trim());
-
-    if (!result.changes) {
-
-        return res.status(404).json({
-            success: false,
-            message: "License not found"
-        });
-    }
-
-    res.json({
-        success: true,
-        message: "License revoked"
-    });
-});
-
-// =====================================
-// VERIFY LICENSE
-// =====================================
-
-const verifyLicense = db.transaction((
-    key,
-    deviceId,
-    username,
-    email
-) => {
-
-    const license = db.prepare(
-        "SELECT * FROM licenses WHERE key = ?"
-    ).get(key);
-
-    if (!license || !license.active) {
-
-        return {
-            success: false,
-            status: 403,
-            message: "Invalid or revoked license"
-        };
-    }
-
-    if (license.expires_at !== null &&
-        Date.now() >= license.expires_at) {
-
-        return {
-            success: false,
-            status: 403,
-            message: "License expired"
-        };
-    }
-
-    const existing = db.prepare(`
-        SELECT device_id
-        FROM license_devices
-        WHERE license_key = ?
-        AND device_id = ?
-    `).get(key, deviceId);
-
-    if (!existing) {
-
-        const count = getDeviceCount(key);
-
-        if (license.max_devices !== 0 &&
-            count >= license.max_devices) {
-
-            return {
-                success: false,
-                status: 403,
-                message: "Device limit reached for this license"
-            };
-        }
-
-        db.prepare(`
-            INSERT INTO license_devices
-            (license_key, device_id, activated_at)
-            VALUES (?, ?, ?)
-        `).run(key, deviceId, Date.now());
-    }
-
-    const now = Date.now();
-
-    // Save or update the voluntarily supplied profile.
-
-    db.prepare(`
-        INSERT INTO user_profiles (
-            license_key,
-            device_id,
-            username,
-            email,
-            first_seen,
-            last_seen
-        )
-        VALUES (?, ?, ?, ?, ?, ?)
-
-        ON CONFLICT (license_key, device_id)
-        DO UPDATE SET
-
-            username = CASE
-                WHEN excluded.username != ''
-                THEN excluded.username
-                ELSE user_profiles.username
-            END,
-
-            email = CASE
-                WHEN excluded.email != ''
-                THEN excluded.email
-                ELSE user_profiles.email
-            END,
-
-            last_seen = excluded.last_seen
-    `).run(
-        key,
-        deviceId,
-        username || "",
-        email || "",
-        now,
-        now
+/* ADMIN: LIST LICENSES */
+
+app.get("/admin/licenses", requireAdmin, (req, res) => {
+  const licenses = db.prepare(`
+    SELECT * FROM licenses ORDER BY created_at DESC
+  `).all();
+
+  const getDevices = db.prepare(`
+    SELECT device_id, activated_at, paused_at
+    FROM license_devices
+    WHERE license_key = ?
+  `);
+
+  const result = licenses.map(item => {
+    const devices = getDevices.all(item.key);
+    const expired = isExpired(
+      item.expires_at,
+      item.paused_total_ms || 0
     );
 
     return {
-        success: true,
-        status: 200,
-        message: "License verified",
-        expiresAt: license.expires_at
+      key: item.key,
+      active: !!item.active,
+      paused: !!item.paused_at,
+      status: !item.active
+        ? "REVOKED"
+        : item.paused_at
+          ? "PAUSED"
+          : expired
+            ? "EXPIRED"
+            : "ACTIVE",
+      expiresAt: item.expires_at,
+      maxDevices: item.max_devices,
+      deviceCount: devices.length,
+      devices: devices.map(d => ({
+        deviceId: d.device_id,
+        activatedAt: d.activated_at,
+        paused: !!d.paused_at
+      }))
     };
+  });
 
+  res.json({
+    success: true,
+    total: result.length,
+    active: result.filter(x => x.status === "ACTIVE").length,
+    paused: result.filter(x => x.status === "PAUSED").length,
+    licenses: result
+  });
 });
 
-// =====================================
-// PUBLIC VERIFY ENDPOINT
-// =====================================
+/* ADMIN: LIST USERS */
+
+app.get("/admin/users", requireAdmin, (req, res) => {
+  const users = db.prepare(`
+    SELECT
+      p.license_key,
+      p.device_id,
+      p.username,
+      p.email,
+      p.first_seen,
+      p.last_seen,
+      d.paused_at,
+      l.active AS license_active,
+      l.paused_at AS license_paused
+    FROM user_profiles p
+    LEFT JOIN license_devices d
+      ON d.license_key = p.license_key
+      AND d.device_id = p.device_id
+    LEFT JOIN licenses l
+      ON l.key = p.license_key
+    ORDER BY p.last_seen DESC
+  `).all();
+
+  res.json(users.map(x => ({
+    key: x.license_key,
+    deviceId: x.device_id,
+    username: x.username,
+    email: x.email,
+    firstSeen: x.first_seen,
+    lastSeen: x.last_seen,
+    paused: !!x.paused_at,
+    status: !x.license_active
+      ? "REVOKED"
+      : x.license_paused
+        ? "KEY PAUSED"
+        : x.paused_at
+          ? "DEVICE PAUSED"
+          : "ACTIVE"
+  })));
+});
+
+/* ADMIN: CREATE KEY */
+
+app.post("/admin/create", requireAdmin, (req, res) => {
+  const days = Number(req.body.days);
+  const maxDevices = Number(req.body.maxDevices);
+
+  if (!Number.isInteger(days) || days < 0 || days > 36500) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid expiration days"
+    });
+  }
+
+  if (
+    !Number.isInteger(maxDevices) ||
+    maxDevices < 0 ||
+    maxDevices > 10000
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid device limit"
+    });
+  }
+
+  let key;
+
+  do {
+    key = makeKey();
+  } while (db.prepare(
+    "SELECT key FROM licenses WHERE key = ?"
+  ).get(key));
+
+  const expiresAt = days === 0
+    ? null
+    : now() + days * 24 * 60 * 60 * 1000;
+
+  db.prepare(`
+    INSERT INTO licenses
+      (key, expires_at, active, created_at, max_devices,
+       paused_at, paused_total_ms)
+    VALUES (?, ?, 1, ?, ?, NULL, 0)
+  `).run(key, expiresAt, now(), maxDevices);
+
+  res.json({
+    success: true,
+    key,
+    expiresAt,
+    maxDevices
+  });
+});
+
+/* ADMIN: PAUSE KEY */
+
+app.post("/admin/pause", requireAdmin, (req, res) => {
+  const key = String(req.body.key || "").trim();
+
+  const result = db.prepare(`
+    UPDATE licenses
+    SET paused_at = ?
+    WHERE key = ? AND active = 1 AND paused_at IS NULL
+  `).run(now(), key);
+
+  if (!result.changes) {
+    return res.status(404).json({
+      success: false,
+      message: "Key not found or already paused"
+    });
+  }
+
+  res.json({
+    success: true,
+    message: "License paused"
+  });
+});
+
+/* ADMIN: RESUME KEY */
+
+app.post("/admin/resume", requireAdmin, (req, res) => {
+  const key = String(req.body.key || "").trim();
+
+  const license = db.prepare(
+    "SELECT * FROM licenses WHERE key = ?"
+  ).get(key);
+
+  if (!license || !license.paused_at) {
+    return res.status(404).json({
+      success: false,
+      message: "Paused license not found"
+    });
+  }
+
+  const duration = now() - license.paused_at;
+
+  db.prepare(`
+    UPDATE licenses
+    SET paused_total_ms = paused_total_ms + ?,
+        paused_at = NULL
+    WHERE key = ?
+  `).run(duration, key);
+
+  res.json({
+    success: true,
+    message: "License resumed"
+  });
+});
+
+/* ADMIN: REVOKE KEY */
+
+app.post("/admin/revoke", requireAdmin, (req, res) => {
+  const key = String(req.body.key || "").trim();
+
+  const result = db.prepare(`
+    UPDATE licenses
+    SET active = 0, paused_at = NULL
+    WHERE key = ?
+  `).run(key);
+
+  if (!result.changes) {
+    return res.status(404).json({
+      success: false,
+      message: "Key not found"
+    });
+  }
+
+  res.json({
+    success: true,
+    message: "Key revoked"
+  });
+});
+
+/* ADMIN: PAUSE DEVICE */
+
+app.post("/admin/pause-device", requireAdmin, (req, res) => {
+  const key = String(req.body.key || "").trim();
+  const deviceId = String(req.body.deviceId || "").trim();
+
+  const result = db.prepare(`
+    UPDATE license_devices
+    SET paused_at = ?
+    WHERE license_key = ?
+      AND device_id = ?
+      AND paused_at IS NULL
+  `).run(now(), key, deviceId);
+
+  if (!result.changes) {
+    return res.status(404).json({
+      success: false,
+      message: "Device not found or already paused"
+    });
+  }
+
+  res.json({
+    success: true,
+    message: "Device paused"
+  });
+});
+
+/* ADMIN: RESUME DEVICE */
+
+app.post("/admin/resume-device", requireAdmin, (req, res) => {
+  const key = String(req.body.key || "").trim();
+  const deviceId = String(req.body.deviceId || "").trim();
+
+  const result = db.prepare(`
+    UPDATE license_devices
+    SET paused_at = NULL
+    WHERE license_key = ?
+      AND device_id = ?
+      AND paused_at IS NOT NULL
+  `).run(key, deviceId);
+
+  if (!result.changes) {
+    return res.status(404).json({
+      success: false,
+      message: "Paused device not found"
+    });
+  }
+
+  res.json({
+    success: true,
+    message: "Device resumed"
+  });
+});
+
+/* ADMIN: REMOVE DEVICE */
+
+app.post("/admin/remove-device", requireAdmin, (req, res) => {
+  const key = String(req.body.key || "").trim();
+  const deviceId = String(req.body.deviceId || "").trim();
+
+  const remove = db.transaction(() => {
+    db.prepare(`
+      DELETE FROM license_devices
+      WHERE license_key = ? AND device_id = ?
+    `).run(key, deviceId);
+
+    db.prepare(`
+      DELETE FROM user_profiles
+      WHERE license_key = ? AND device_id = ?
+    `).run(key, deviceId);
+
+    /* Prevent legacy migration from restoring removed HWID */
+    if (hasColumn("licenses", "device_id")) {
+      db.prepare(`
+        UPDATE licenses
+        SET device_id = NULL
+        WHERE key = ? AND device_id = ?
+      `).run(key, deviceId);
+    }
+  });
+
+  remove();
+
+  res.json({
+    success: true,
+    message: "Device removed"
+  });
+});
+
+/* CLIENT: VERIFY LICENSE */
 
 app.post("/verify", (req, res) => {
+  const key = String(req.body.key || "").trim();
+  const deviceId = String(req.body.deviceId || "").trim();
+  const username = String(req.body.username || "")
+    .trim().slice(0, 80);
+  const email = String(req.body.email || "")
+    .trim().slice(0, 120);
 
-    const key = req.body?.key;
-    const deviceId = req.body?.deviceId;
+  if (!key || !deviceId) {
+    return res.status(400).json({
+      success: false,
+      message: "Key and deviceId are required"
+    });
+  }
 
-    const username = req.body?.username;
-    const email = req.body?.email;
+  if (key.length > 100 || deviceId.length > 200) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid input"
+    });
+  }
 
-    if (typeof key !== "string" ||
-        typeof deviceId !== "string" ||
-        !key.trim() ||
-        !deviceId.trim()) {
+  const license = db.prepare(`
+    SELECT * FROM licenses WHERE key = ?
+  `).get(key);
 
-        return res.status(400).json({
-            success: false,
-            message: "Key and device ID required"
-        });
+  if (!license || !license.active) {
+    return res.status(403).json({
+      success: false,
+      message: "Invalid or revoked license"
+    });
+  }
+
+  if (license.paused_at) {
+    return res.status(403).json({
+      success: false,
+      message: "License is paused"
+    });
+  }
+
+  if (isExpired(
+    license.expires_at,
+    license.paused_total_ms || 0
+  )) {
+    return res.status(403).json({
+      success: false,
+      message: "License expired"
+    });
+  }
+
+  const device = db.prepare(`
+    SELECT * FROM license_devices
+    WHERE license_key = ? AND device_id = ?
+  `).get(key, deviceId);
+
+  if (device && device.paused_at) {
+    return res.status(403).json({
+      success: false,
+      message: "This device is paused"
+    });
+  }
+
+  if (!device) {
+    const count = db.prepare(`
+      SELECT COUNT(*) AS total
+      FROM license_devices
+      WHERE license_key = ?
+    `).get(key).total;
+
+    if (
+      license.max_devices !== 0 &&
+      count >= license.max_devices
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Maximum device limit reached"
+      });
     }
 
-    if (!validOptionalText(username, 40) ||
-        !validOptionalText(email, 254)) {
+    insertDevice(key, deviceId, now());
+  }
 
-        return res.status(400).json({
-            success: false,
-            message: "Invalid username or email"
-        });
-    }
+  const existingProfile = db.prepare(`
+    SELECT first_seen FROM user_profiles
+    WHERE license_key = ? AND device_id = ?
+  `).get(key, deviceId);
 
-    const cleanUsername =
-        typeof username === "string" ? username.trim() : "";
+  db.prepare(`
+    INSERT INTO user_profiles
+      (license_key, device_id, username, email, first_seen, last_seen)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(license_key, device_id)
+    DO UPDATE SET
+      username = excluded.username,
+      email = excluded.email,
+      last_seen = excluded.last_seen
+  `).run(
+    key,
+    deviceId,
+    username || null,
+    email || null,
+    existingProfile ? existingProfile.first_seen : now(),
+    now()
+  );
 
-    const cleanEmail =
-        typeof email === "string" ? email.trim().toLowerCase() : "";
-
-    if (cleanEmail &&
-        !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(cleanEmail)) {
-
-        return res.status(400).json({
-            success: false,
-            message: "Invalid email address"
-        });
-    }
-
-    try {
-
-        const result = verifyLicense(
-            key.trim(),
-            deviceId.trim(),
-            cleanUsername,
-            cleanEmail
-        );
-
-        if (!result.success) {
-
-            return res.status(result.status).json({
-                success: false,
-                message: result.message
-            });
-        }
-
-        return res.json({
-            success: true,
-            message: result.message,
-            expiresAt: result.expiresAt
-        });
-
-    } catch (e) {
-
-        console.error("License verification error:", e);
-
-        return res.status(500).json({
-            success: false,
-            message: "Internal license server error"
-        });
-    }
+  res.json({
+    success: true,
+    message: "License verified",
+    key,
+    username,
+    expiresAt: license.expires_at,
+    remainingMs: remainingTime(license),
+    lifetime: license.expires_at === null
+  });
 });
 
-// =====================================
-// START SERVER
-// =====================================
+/* ERROR HANDLER */
 
-app.listen(PORT, "0.0.0.0", () => {
+app.use((err, req, res, next) => {
+  console.error("Server error:", err);
 
-    console.log(
-        "RYXX License API running on port " + PORT
-    );
+  res.status(500).json({
+    success: false,
+    message: "Internal server error"
+  });
+});
 
+/* START SERVER */
+
+app.listen(PORT, () => {
+  console.log(
+    "RYXX LICENSE SERVER running on port " + PORT
+  );
 });
