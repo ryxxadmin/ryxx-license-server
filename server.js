@@ -1,9 +1,14 @@
 
+"use strict";
+
 const express = require("express");
 const crypto = require("crypto");
 const Database = require("better-sqlite3");
+const path = require("path");
 
 const app = express();
+
+app.disable("x-powered-by");
 app.use(express.json({ limit: "10kb" }));
 
 const PORT = process.env.PORT || 3000;
@@ -14,7 +19,10 @@ if (!ADMIN_SECRET) {
   throw new Error("ADMIN_SECRET environment variable is required");
 }
 
+/* DATABASE */
+
 const db = new Database(DB_PATH);
+
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
 
@@ -26,11 +34,13 @@ function hasColumn(table, column) {
 
 function addColumn(table, column, definition) {
   if (!hasColumn(table, column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    db.exec(
+      `ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`
+    );
   }
 }
 
-/* DATABASE TABLES */
+/* TABLES */
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS licenses (
@@ -48,8 +58,7 @@ CREATE TABLE IF NOT EXISTS license_devices (
   paused_at INTEGER,
   PRIMARY KEY (license_key, device_id),
   FOREIGN KEY (license_key)
-    REFERENCES licenses(key)
-    ON DELETE CASCADE
+    REFERENCES licenses(key) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS user_profiles (
@@ -63,7 +72,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
 );
 `);
 
-/* DATABASE MIGRATIONS */
+/* MIGRATIONS */
 
 addColumn("licenses", "max_devices", "INTEGER NOT NULL DEFAULT 1");
 addColumn("licenses", "paused_at", "INTEGER");
@@ -77,7 +86,6 @@ addColumn("user_profiles", "email", "TEXT");
 addColumn("user_profiles", "first_seen", "INTEGER NOT NULL DEFAULT 0");
 addColumn("user_profiles", "last_seen", "INTEGER NOT NULL DEFAULT 0");
 
-/* Support older device table timestamp column */
 if (hasColumn("license_devices", "created_at")) {
   db.exec(`
     UPDATE license_devices
@@ -85,7 +93,6 @@ if (hasColumn("license_devices", "created_at")) {
   `);
 }
 
-/* Migrate old single-device license records */
 if (hasColumn("licenses", "device_id")) {
   const oldDevices = db.prepare(`
     SELECT key, device_id, created_at
@@ -95,8 +102,14 @@ if (hasColumn("licenses", "device_id")) {
 
   const migrate = db.transaction(() => {
     for (const item of oldDevices) {
-      const columns = ["license_key", "device_id", "activated_at"];
+      const columns = [
+        "license_key",
+        "device_id",
+        "activated_at"
+      ];
+
       const values = ["?", "?", "?"];
+
       const params = [
         item.key,
         item.device_id,
@@ -111,7 +124,7 @@ if (hasColumn("licenses", "device_id")) {
 
       db.prepare(`
         INSERT OR IGNORE INTO license_devices
-          (${columns.join(",")})
+        (${columns.join(",")})
         VALUES (${values.join(",")})
       `).run(...params);
     }
@@ -162,7 +175,10 @@ function requireAdmin(req, res, next) {
   const a = Buffer.from(supplied);
   const b = Buffer.from(ADMIN_SECRET);
 
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+  if (
+    a.length !== b.length ||
+    !crypto.timingSafeEqual(a, b)
+  ) {
     return res.status(401).json({
       success: false,
       message: "Unauthorized"
@@ -180,9 +196,9 @@ function insertDevice(key, deviceId, timestamp) {
   ];
 
   const values = ["?", "?", "?"];
+
   const params = [key, deviceId, timestamp];
 
-  /* Older databases may require created_at too */
   if (hasColumn("license_devices", "created_at")) {
     columns.push("created_at");
     values.push("?");
@@ -191,9 +207,13 @@ function insertDevice(key, deviceId, timestamp) {
 
   db.prepare(`
     INSERT INTO license_devices
-      (${columns.join(",")})
+    (${columns.join(",")})
     VALUES (${values.join(",")})
   `).run(...params);
+}
+
+function getInput(req, name) {
+  return String(req.body[name] || "").trim();
 }
 
 /* HEALTH */
@@ -204,6 +224,22 @@ app.get("/health", (req, res) => {
     server: "RYXX LICENSE SERVER",
     status: "ONLINE"
   });
+});
+
+/* LAUNCHER FILES */
+
+const publicDirectory = path.join(__dirname, "public");
+
+app.use(
+  "/launcher",
+  express.static(publicDirectory, {
+    index: "index.html",
+    dotfiles: "deny"
+  })
+);
+
+app.get("/launcher", (req, res) => {
+  res.redirect("/launcher/");
 });
 
 /* OWNER DASHBOARD */
@@ -217,10 +253,9 @@ app.get("/", (req, res) => {
 <title>RYXX OWNER</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#0c1016;color:#eaf2f5;font-family:Arial,sans-serif}
+body{margin:0;background:#0c1016;color:#eaf2f5;font-family:Arial}
 header{padding:20px;background:#17212b;border-bottom:1px solid #29414a}
 h1{margin:0;color:#68dccf}
-small{color:#aab4bc}
 main{padding:15px;max-width:1100px;margin:auto}
 .card{background:#17212b;border:1px solid #29414a;border-radius:12px;padding:15px;margin:12px 0}
 input,select,button{width:100%;padding:12px;margin:6px 0;border-radius:8px;border:1px solid #40515c;background:#0c1016;color:white}
@@ -242,6 +277,7 @@ button.secondary{background:#40515c;color:white}
 <small>ULTIMATE LICENSE CONTROL CENTER</small>
 </header>
 <main>
+
 <div class="card">
 <h3>Owner Login</h3>
 <input id="secret" type="password" placeholder="Admin secret">
@@ -250,6 +286,7 @@ button.secondary{background:#40515c;color:white}
 </div>
 
 <div id="panel" style="display:none">
+
 <div class="card">
 <h3>License Overview</h3>
 <div class="grid">
@@ -262,7 +299,7 @@ button.secondary{background:#40515c;color:white}
 
 <div class="card">
 <h3>Create License</h3>
-<input id="days" type="number" min="0" value="30" placeholder="Days (0 = lifetime)">
+<input id="days" type="number" min="0" value="30">
 <select id="maxDevices">
 <option value="1">1 PC</option>
 <option value="2">2 PCs</option>
@@ -286,6 +323,12 @@ button.secondary{background:#40515c;color:white}
 <h3>Registered Users / HWID</h3>
 <div id="userList"></div>
 </div>
+
+<div class="card">
+<h3>PC Web Launcher</h3>
+<a href="/launcher/" style="color:#68dccf">OPEN RYXX LAUNCHER</a>
+</div>
+
 </div>
 </main>
 
@@ -294,6 +337,16 @@ let secret = "";
 
 function el(id) {
   return document.getElementById(id);
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({
+    "&":"&amp;",
+    "<":"&lt;",
+    ">":"&gt;",
+    '"':"&quot;",
+    "'":"&#39;"
+  })[c]);
 }
 
 async function api(path, method="GET", body=null) {
@@ -340,45 +393,64 @@ async function loadAll() {
     el("paused").textContent = data.paused;
     el("users").textContent = users.length;
 
-    el("licenses").innerHTML = data.licenses.map(x => \`
-      <div class="item">
-        <b>\${x.key}</b>
-        <div class="muted">Status: \${x.status}</div>
-        <div class="muted">Expires: \${x.expiresAt ? new Date(x.expiresAt).toLocaleString() : "LIFETIME"}</div>
-        <div class="muted">Devices: \${x.deviceCount}/\${x.maxDevices === 0 ? "Unlimited" : x.maxDevices}</div>
-        <div class="actions">
-          <button onclick="keyAction('\${x.key}','\${x.paused ? 'resume' : 'pause'}')">\${x.paused ? 'RESUME' : 'PAUSE'}</button>
-          <button class="danger" onclick="keyAction('\${x.key}','revoke')">REVOKE</button>
-        </div>
-      </div>
-    \`).join("");
+    el("licenses").innerHTML = data.licenses.map(x => {
+      const key = escapeHtml(x.key);
 
-    el("userList").innerHTML = users.map(x => \`
-      <div class="item">
-        <b>\${escapeHtml(x.username || "Unknown user")}</b>
-        <div class="muted">Key: \${escapeHtml(x.key)}</div>
-        <div class="muted">HWID: \${escapeHtml(x.deviceId)}</div>
-        <div class="muted">Status: \${escapeHtml(x.status)}</div>
-        <div class="muted">Last seen: \${new Date(x.lastSeen).toLocaleString()}</div>
-        <div class="actions">
-          <button onclick="deviceAction('\${encodeURIComponent(x.key)}','\${encodeURIComponent(x.deviceId)}','\${x.paused ? 'resume' : 'pause'}')">\${x.paused ? 'RESUME HWID' : 'PAUSE HWID'}</button>
-          <button class="danger" onclick="removeDevice('\${encodeURIComponent(x.key)}','\${encodeURIComponent(x.deviceId)}')">REMOVE HWID</button>
+      return \`
+        <div class="item">
+          <b>\${key}</b>
+          <div class="muted">Status: \${escapeHtml(x.status)}</div>
+          <div class="muted">
+            Expires: \${x.expiresAt
+              ? new Date(x.expiresAt).toLocaleString()
+              : "LIFETIME"}
+          </div>
+          <div class="muted">
+            Devices: \${x.deviceCount}/\${x.maxDevices === 0
+              ? "Unlimited" : x.maxDevices}
+          </div>
+          <div class="actions">
+            <button onclick="keyAction('\${key}','\${x.paused ? 'resume' : 'pause'}')">
+              \${x.paused ? "RESUME" : "PAUSE"}
+            </button>
+            <button class="danger" onclick="keyAction('\${key}','revoke')">
+              REVOKE
+            </button>
+          </div>
         </div>
-      </div>
-    \`).join("");
+      \`;
+    }).join("");
+
+    el("userList").innerHTML = users.map(x => {
+      const key = escapeHtml(x.key);
+      const device = escapeHtml(x.deviceId);
+
+      return \`
+        <div class="item">
+          <b>\${escapeHtml(x.username || "Unknown user")}</b>
+          <div class="muted">Key: \${key}</div>
+          <div class="muted">HWID: \${device}</div>
+          <div class="muted">Status: \${escapeHtml(x.status)}</div>
+          <div class="muted">
+            Last seen: \${x.lastSeen
+              ? new Date(x.lastSeen).toLocaleString()
+              : "Unknown"}
+          </div>
+          <div class="actions">
+            <button onclick="deviceAction('\${encodeURIComponent(x.key)}','\${encodeURIComponent(x.deviceId)}','\${x.paused ? 'resume' : 'pause'}')">
+              \${x.paused ? "RESUME HWID" : "PAUSE HWID"}
+            </button>
+            <button class="danger" onclick="removeDevice('\${encodeURIComponent(x.key)}','\${encodeURIComponent(x.deviceId)}')">
+              REMOVE HWID
+            </button>
+          </div>
+        </div>
+      \`;
+    }).join("");
+
   } catch (e) {
     el("message").textContent = e.message;
   }
-}
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, c => ({
-    "&":"&amp;",
-    "<":"&lt;",
-    ">":"&gt;",
-    '"':"&quot;",
-    "'":"&#39;"
-  })[c]);
 }
 
 async function createKey() {
@@ -452,6 +524,7 @@ app.get("/admin/licenses", requireAdmin, (req, res) => {
 
   const result = licenses.map(item => {
     const devices = getDevices.all(item.key);
+
     const expired = isExpired(
       item.expires_at,
       item.paused_total_ms || 0
@@ -557,13 +630,13 @@ app.post("/admin/create", requireAdmin, (req, res) => {
 
   do {
     key = makeKey();
-  } while (db.prepare(
-    "SELECT key FROM licenses WHERE key = ?"
-  ).get(key));
+  } while (
+    db.prepare("SELECT key FROM licenses WHERE key = ?").get(key)
+  );
 
   const expiresAt = days === 0
     ? null
-    : now() + days * 24 * 60 * 60 * 1000;
+    : now() + days * 86400000;
 
   db.prepare(`
     INSERT INTO licenses
@@ -583,7 +656,7 @@ app.post("/admin/create", requireAdmin, (req, res) => {
 /* ADMIN: PAUSE KEY */
 
 app.post("/admin/pause", requireAdmin, (req, res) => {
-  const key = String(req.body.key || "").trim();
+  const key = getInput(req, "key");
 
   const result = db.prepare(`
     UPDATE licenses
@@ -607,13 +680,13 @@ app.post("/admin/pause", requireAdmin, (req, res) => {
 /* ADMIN: RESUME KEY */
 
 app.post("/admin/resume", requireAdmin, (req, res) => {
-  const key = String(req.body.key || "").trim();
+  const key = getInput(req, "key");
 
-  const license = db.prepare(
-    "SELECT * FROM licenses WHERE key = ?"
-  ).get(key);
+  const license = db.prepare(`
+    SELECT * FROM licenses WHERE key = ?
+  `).get(key);
 
-  if (!license || !license.paused_at) {
+  if (!license || !license.paused_at || !license.active) {
     return res.status(404).json({
       success: false,
       message: "Paused license not found"
@@ -638,7 +711,7 @@ app.post("/admin/resume", requireAdmin, (req, res) => {
 /* ADMIN: REVOKE KEY */
 
 app.post("/admin/revoke", requireAdmin, (req, res) => {
-  const key = String(req.body.key || "").trim();
+  const key = getInput(req, "key");
 
   const result = db.prepare(`
     UPDATE licenses
@@ -662,8 +735,8 @@ app.post("/admin/revoke", requireAdmin, (req, res) => {
 /* ADMIN: PAUSE DEVICE */
 
 app.post("/admin/pause-device", requireAdmin, (req, res) => {
-  const key = String(req.body.key || "").trim();
-  const deviceId = String(req.body.deviceId || "").trim();
+  const key = getInput(req, "key");
+  const deviceId = getInput(req, "deviceId");
 
   const result = db.prepare(`
     UPDATE license_devices
@@ -689,8 +762,8 @@ app.post("/admin/pause-device", requireAdmin, (req, res) => {
 /* ADMIN: RESUME DEVICE */
 
 app.post("/admin/resume-device", requireAdmin, (req, res) => {
-  const key = String(req.body.key || "").trim();
-  const deviceId = String(req.body.deviceId || "").trim();
+  const key = getInput(req, "key");
+  const deviceId = getInput(req, "deviceId");
 
   const result = db.prepare(`
     UPDATE license_devices
@@ -716,8 +789,15 @@ app.post("/admin/resume-device", requireAdmin, (req, res) => {
 /* ADMIN: REMOVE DEVICE */
 
 app.post("/admin/remove-device", requireAdmin, (req, res) => {
-  const key = String(req.body.key || "").trim();
-  const deviceId = String(req.body.deviceId || "").trim();
+  const key = getInput(req, "key");
+  const deviceId = getInput(req, "deviceId");
+
+  if (!key || !deviceId) {
+    return res.status(400).json({
+      success: false,
+      message: "Key and deviceId are required"
+    });
+  }
 
   const remove = db.transaction(() => {
     db.prepare(`
@@ -730,7 +810,6 @@ app.post("/admin/remove-device", requireAdmin, (req, res) => {
       WHERE license_key = ? AND device_id = ?
     `).run(key, deviceId);
 
-    /* Prevent legacy migration from restoring removed HWID */
     if (hasColumn("licenses", "device_id")) {
       db.prepare(`
         UPDATE licenses
@@ -752,15 +831,22 @@ app.post("/admin/remove-device", requireAdmin, (req, res) => {
 
 app.post("/verify", (req, res) => {
   const key = String(req.body.key || "").trim();
-  const deviceId = String(req.body.deviceId || "").trim();
+
+  // Supports both old and new frontend field names.
+  const deviceId = String(
+    req.body.deviceId || req.body.device_id || ""
+  ).trim();
+
   const username = String(req.body.username || "")
     .trim().slice(0, 80);
+
   const email = String(req.body.email || "")
     .trim().slice(0, 120);
 
   if (!key || !deviceId) {
     return res.status(400).json({
       success: false,
+      ok: false,
       message: "Key and deviceId are required"
     });
   }
@@ -768,6 +854,7 @@ app.post("/verify", (req, res) => {
   if (key.length > 100 || deviceId.length > 200) {
     return res.status(400).json({
       success: false,
+      ok: false,
       message: "Invalid input"
     });
   }
@@ -779,6 +866,7 @@ app.post("/verify", (req, res) => {
   if (!license || !license.active) {
     return res.status(403).json({
       success: false,
+      ok: false,
       message: "Invalid or revoked license"
     });
   }
@@ -786,6 +874,7 @@ app.post("/verify", (req, res) => {
   if (license.paused_at) {
     return res.status(403).json({
       success: false,
+      ok: false,
       message: "License is paused"
     });
   }
@@ -796,6 +885,7 @@ app.post("/verify", (req, res) => {
   )) {
     return res.status(403).json({
       success: false,
+      ok: false,
       message: "License expired"
     });
   }
@@ -808,6 +898,7 @@ app.post("/verify", (req, res) => {
   if (device && device.paused_at) {
     return res.status(403).json({
       success: false,
+      ok: false,
       message: "This device is paused"
     });
   }
@@ -825,11 +916,22 @@ app.post("/verify", (req, res) => {
     ) {
       return res.status(403).json({
         success: false,
+        ok: false,
         message: "Maximum device limit reached"
       });
     }
 
-    insertDevice(key, deviceId, now());
+    try {
+      insertDevice(key, deviceId, now());
+    } catch (error) {
+      console.error("Device registration error:", error);
+
+      return res.status(500).json({
+        success: false,
+        ok: false,
+        message: "Device registration failed"
+      });
+    }
   }
 
   const existingProfile = db.prepare(`
@@ -857,12 +959,22 @@ app.post("/verify", (req, res) => {
 
   res.json({
     success: true,
+    ok: true,
     message: "License verified",
     key,
     username,
     expiresAt: license.expires_at,
     remainingMs: remainingTime(license),
     lifetime: license.expires_at === null
+  });
+});
+
+/* NOT FOUND */
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: "Endpoint not found"
   });
 });
 
@@ -882,5 +994,9 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(
     "RYXX LICENSE SERVER running on port " + PORT
+  );
+
+  console.log(
+    "RYXX WEB LAUNCHER: /launcher/"
   );
 });
